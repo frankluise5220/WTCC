@@ -1,4 +1,4 @@
-/* v5.30 · WTCC 换水控制器固件 · 硬件 WTCC-ESP32-RLY4-V1
+/* v5.31 · WTCC 换水控制器固件 · 硬件 WTCC-ESP32-RLY4-V1
  * ⚠ 两个版本号各管一段，都要改：
  *    · 软件版本 = 下面的 #define FW_VER        → 改固件逻辑就动它
  *    · 硬件型号 = 后面的 HW_MODEL / HW_REV 宏   → 换板子/改电路才动
@@ -83,7 +83,7 @@
  * 所以"到底烧进去没有"看时间戳即可，不必再靠版本号猜。
  * 硬件型号另有 HW_MODEL / HW_REV（见文件前部「硬件身份」一节），不在这里。
  * ⚠ 改 FW_VER 时，把【文件第 1 行】的版本号一起改 —— 那行是给人一眼看版本用的。 */
-#define FW_VER   "v5.30"
+#define FW_VER   "v5.31"
 #define FW_BUILD __DATE__ " " __TIME__
 
 /* ======== v5.30：让「为什么重启」能被事后查到 ========
@@ -162,6 +162,20 @@ static void dbgStall(unsigned long gapMs, unsigned long maxGapMs) {
  *   ① PUB_GUARD 阈值 15s → 800ms（loop 永不被 MQTT 拖住超 1 秒）；
  *   ② tryPub 返回 false 立即 disconnect（连接已坏不再逐条空转）；
  *   ③ setSocketTimeout 2s → 1s（该函数单位是秒，1s 是最小值，亚秒级靠 PUB_GUARD）。
+ */
+
+/* ======== v5.31：修 v5.29「把公网 MQTT 连死」========
+ * 现场（2026-12-19 13:33 刷 v5.30 后）：设备 phase 正常待机，但 /state 的 mqtt 恒为 0，
+ *   broker 侧 150 秒收不到任何实时报文，HA 的按钮命令全部落空（没人订阅，也不报错）。
+ * A/B 对照（同一台设备、同一网络、同一条刷写通道）：
+ *   · 刷回 v5.28 → 10.9 秒连上，150 秒 30 次采样全为 1，每 10 秒发满 18 条（累计 288 条）
+ *   · 刷 v5.30   → 13:33~14:20 全程 0 次连接
+ *   两次 CI 用的 PubSubClient 都是 2.8.0、core 都是 esp32:esp32@3.3.12，
+ *   唯一差异就是 v5.29 动的那两个参数。
+ * 结论：① connect 等 CONNACK 只给 1 秒太紧（公网 RTT 195ms，抖一下就超时）；
+ *   ② PUB_GUARD 800ms 也跑不完 18 条 publish（18×195ms≈3.5s），即使连上也会被自己断掉。
+ * 修正：setSocketTimeout 1→2 秒；PUB_GUARD 800ms→4000ms；并把连接结果（耗时 / state 码）
+ *   写进 /log 和 /state 的 mst —— 以后断连不必再从现象倒推。
  */
 
 /* ======== v5.28：根治「偶发卡死、只能手动上电」========
@@ -775,6 +789,14 @@ unsigned long tmr = 0, lastWiFiRetry = 0, lastMqttTry = 0, lastPub = 0, lastDisp
 bool holdALost = false, holdBLost = false;
 unsigned long holdAT0 = 0, holdBT0 = 0;
 byte dispubFail = 0;
+/* v5.31：MQTT 连接结果留痕（/state.mst 与 /log），断连时不必再从现象倒推。
+ *   lastMqttState = 最近一次 connect 失败时 mqtt.state() 的码：
+ *   -4=超时(等不到 CONNACK) -3=连接丢失 -2=失败 -1=已断开 1=协议版本 2=标识符
+ *   3=服务器不可用 4=账号密码错 5=未授权 */
+byte lastMqttState = 99;
+unsigned int lastMqttMs = 0;     // 最近一次连接成功的耗时（ms）
+byte mqttFailN = 0;              // 连续失败次数（日志只在前 3 次与每 10 次记一条，防刷爆环形缓冲）
+bool mqttWasUp = false;          // 上一轮是否处于已连接状态（用于记断开）
 bool apOff = false;              // 连上家网后热点已关
   unsigned long apOffAt = 0;       // 热点关闭时刻
   unsigned long lastApCheck = 0;    // 热点自愈巡检计时（每 5 秒核对一次）
@@ -1593,6 +1615,8 @@ String stateText() {
   s += ",\"rr\":\"" + String(resetReasonTxt) + (prevWdgReset ? "+WDG" : "") + "\"";
   s += ",\"bc\":" + String(bootCnt);
   s += ",\"lmg\":" + String(prevSessionMaxGap);
+  s += ",\"mst\":" + String((int)lastMqttState);   // v5.31：最近一次连接失败码（99=还没失败过）
+  s += ",\"mtm\":" + String(lastMqttMs);           // v5.31：最近一次连接成功耗时(ms)
   s += ",\"pubfail\":" + String(dispubFail);
   s += "}";
   return s;
@@ -1710,8 +1734,10 @@ void mqttPubStates() {
    *   ③ 任一 tryPub 返回 false（连接已坏）立即 disconnect，不再逐条空转。
    *   这样半开连接最多让 loop 卡 ~0.8s，网页始终响应，下次 loop 走 mqttConnect 重建。 */
   unsigned long t0 = millis();
+  /* v5.31：阈值 800ms → 4000ms。18 条 publish 在 195ms RTT 的公网 broker 上最坏要 ~3.5s，
+   *   800ms 必然中途 self-disconnect。4 秒仍远小于原来 15 秒，WebServer 不会排长队。 */
   #define PUB_GUARD(topic, val) \
-    do { if (millis() - t0 > 800UL) { mqtt.disconnect(); return; } \
+    do { if (millis() - t0 > 4000UL) { mqtt.disconnect(); return; } \
          if (!tryPub(topic, val)) { mqtt.disconnect(); return; } } while (0)
 
   PUB_GUARD("esp-pump/floatA", onoff(trigAny(SEN_A, RED_A, senAPol)));
@@ -1751,7 +1777,22 @@ void mqttConnect() {
    * 修法：这里 setBufferSize(1024) + tryPub() 显式传长度，两处缺一不可。
    * ⚠ 以后再加长 device / 实体名，先算 5+2+strlen(topic)+payload 有没有超这个值。 */
   mqtt.setBufferSize(1024);
-  if (mqtt.connect("esp-pump", mqttUser, mqttPass)) {
+  /* v5.31：连接结果落盘。成功记耗时，失败记 state 码 —— 这是「HA 按钮点了没反应」
+   * 第一现场唯一的证据（publish 落空时 broker 和 HA 都不会报错）。 */
+  unsigned long mqttTryAt = millis();
+  bool ok = mqtt.connect("esp-pump", mqttUser, mqttPass);
+  if (ok) {
+    lastMqttMs = (unsigned int)(millis() - mqttTryAt);
+    mqttWasUp = true; mqttFailN = 0;
+    evLog("MQTT", String("连接成功 ") + String(lastMqttMs) + "ms");
+  } else {
+    lastMqttState = mqtt.state();
+    mqttFailN++;
+    if (mqttFailN <= 3 || mqttFailN % 10 == 0)
+      evLog("MQTT", String("连接失败 state=") + String((int)lastMqttState) +
+                    " 第" + String(mqttFailN) + "次 " + String((unsigned long)(millis() - mqttTryAt)) + "ms");
+  }
+  if (ok) {
     mqtt.subscribe("esp-pump/cmd");
     mqtt.subscribe("esp-pump/relay1/set");
     mqtt.subscribe("esp-pump/relay2/set");
@@ -3242,7 +3283,7 @@ void setup() {
   // v5.29 再压到 1 秒：setSocketTimeout 的单位是【秒】（库内部 *1000 传给 lwip），
   //   最小值只能到 1。真正亚秒级的阻塞控制靠 mqttPubStates 里的 PUB_GUARD(millis 判 800ms)，
   //   这里的 1 秒只是给 mqtt.connect()/mqtt.loop() 兜底，避免半开连接把 loop 堵死。
-  mqtt.setSocketTimeout(1);   // 单位：秒（PubSubClient 内部 *1000 转 ms 传给 lwip）
+  mqtt.setSocketTimeout(2);   // v5.31：1 秒太紧（公网 RTT 195ms，等 CONNACK 常超 1s），退回 2 秒
   WiFi.mode(WIFI_AP_STA);
   // v5.27：关闭 WiFi modem sleep。ESP32 默认开省电，空闲几十 ms 后射频打盹，
   // 导致热点/家网下的 HTTP 响应多出几十~几百 ms 延迟（网页转圈、点击卡顿）。
@@ -3306,6 +3347,12 @@ void loop() {
   rcTask();          // 单键遥控（IN4）：1击排水 / 2击上水 / 3击换水 / 长按急停
   if (mqttEn && mqttHost[0] != 0) {
     if (!mqtt.connected() && millis() - lastMqttTry > 30000UL) {
+      /* v5.31：曾经连上过又掉了，单独记一条（区别于从头就连不上） */
+      if (mqttWasUp) {
+        mqttWasUp = false;
+        lastMqttState = mqtt.state();
+        evLog("MQTT", String("连接断开 state=") + String((int)lastMqttState));
+      }
       lastMqttTry = millis();
       unsigned long mt = millis();
       mqttConnect();
