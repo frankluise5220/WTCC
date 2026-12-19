@@ -1,4 +1,4 @@
-/* v5.29 · WTCC 换水控制器固件 · 硬件 WTCC-ESP32-RLY4-V1
+/* v5.30 · WTCC 换水控制器固件 · 硬件 WTCC-ESP32-RLY4-V1
  * ⚠ 两个版本号各管一段，都要改：
  *    · 软件版本 = 下面的 #define FW_VER        → 改固件逻辑就动它
  *    · 硬件型号 = 后面的 HW_MODEL / HW_REV 宏   → 换板子/改电路才动
@@ -83,8 +83,74 @@
  * 所以"到底烧进去没有"看时间戳即可，不必再靠版本号猜。
  * 硬件型号另有 HW_MODEL / HW_REV（见文件前部「硬件身份」一节），不在这里。
  * ⚠ 改 FW_VER 时，把【文件第 1 行】的版本号一起改 —— 那行是给人一眼看版本用的。 */
-#define FW_VER   "v5.29"
+#define FW_VER   "v5.30"
 #define FW_BUILD __DATE__ " " __TIME__
+
+/* ======== v5.30：让「为什么重启」能被事后查到 ========
+ * 现场（2026-12-17 大缸换水）：排水泵正转 604 秒后全断、进度回到「当前没有任务」，
+ *   HA 侧看起来像「换水只跑了 10 分钟就停」。固件里 FWD 只有两条出口（下水位到位 /
+ *   T4 到点），都会先切反转再进后续状态，不可能直接回 IDLE —— 所以那只能是【整机复位】。
+ *   但当时查不出复位原因：evLog 是 RAM 环形缓冲，复位即清空；BOOT 那行只写了版本，
+ *   没有复位原因；loopMaxGap 只在串口打印，且一复位就归零。
+ * 本版补三件事，全部落到 NVS（复位也不丢）：
+ *   ① BOOT 日志带上 esp_reset_reason() 的解码文本 —— 欠压(BROWNOUT) / 软件重启(SW)
+ *      / 看门狗(WDT) / 掉电(POWERON) 一眼可分，直接把「适配器被泵拖垮」与
+ *      「看门狗自愈」两条候选区分开；若上一轮是 wdgCb 触发，额外标 +WDG。
+ *   ② 记录上一轮会话的 loop 峰值间隔：上电 3 秒内清零重计，所以【只有落盘的值】
+ *      能跨复位留下来，否则永远是 0。
+ *   ③ loop 间隔 ≥3 秒即 evLog("STALL") 并落盘 —— 卡顿发生在哪一秒、卡多久，
+ *      复位后照样能查到（配合 BOOT 里的「上轮峰值」）。
+ * 写入频率极低（仅在异常卡顿 / 复位前），不必担心 NVS 磨损。
+ */
+#include <Preferences.h>
+#include <esp_system.h>    // v5.30 复位原因：esp_reset_reason()
+static Preferences dbgPrefs;                 // 独立命名空间，不碰 EEPROM 里的配置区
+static uint16_t      bootCnt = 0;            // 累计上电次数（跨复位累加，排障用）
+static unsigned long prevSessionMaxGap = 0;  // 上一轮会话的 loop 峰值间隔（ms）
+static bool          prevWdgReset = false;   // 上一轮是否由 wdgCb 触发重启
+static const char*   resetReasonTxt = "UNKNOWN";
+static const char*   resetReasonCode(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "POWERON";    // 正常上电
+    case ESP_RST_EXT:       return "EXT";        // 外部复位脚
+    case ESP_RST_SW:        return "SW";         // esp_restart()：我们的看门狗/OTA/命令
+    case ESP_RST_PANIC:     return "PANIC";      // 异常/看门狗panic
+    case ESP_RST_INT_WDT:   return "INT_WDT";    // 中断看门狗
+    case ESP_RST_TASK_WDT:  return "TASK_WDT";   // 任务看门狗
+    case ESP_RST_WDT:       return "WDT";        // 其它看门狗
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT:  return "BROWNOUT";   // 欠压 —— 供电被拖垮的典型特征
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "UNKNOWN";
+  }
+}
+/* 开机第一步调用（EEPROM.begin 之后、BOOT 日志之前）：
+ * 读出上一轮留下的痕迹 → 计数 +1 → 清空痕迹（避免误读成本轮的值）。 */
+static void dbgBootRecord() {
+  esp_reset_reason_t r = esp_reset_reason();
+  resetReasonTxt = resetReasonCode(r);
+  if (!dbgPrefs.begin("wtccdbg", false)) return;   // 打不开就退化成只报复位原因
+  bootCnt          = dbgPrefs.getUShort("boot", 0) + 1;
+  prevSessionMaxGap = dbgPrefs.getULong("lmg", 0);
+  prevWdgReset      = dbgPrefs.getBool("wdg", false);
+  unsigned long stallMs = dbgPrefs.getULong("stall", 0);
+  dbgPrefs.putUShort("boot", bootCnt);
+  dbgPrefs.putULong("lmg", 0);        // 本轮重新统计
+  dbgPrefs.putULong("stall", 0);
+  dbgPrefs.putBool("wdg", false);
+  dbgPrefs.end();
+  Serial.printf("[BOOT] reset=%d(%s) bootCnt=%u 上轮loop峰值=%lums 上轮卡顿=%lums wdg=%d\r\n",
+                (int)r, resetReasonTxt, (unsigned)bootCnt,
+                prevSessionMaxGap, stallMs, (int)prevWdgReset);
+}
+/* 卡顿落盘：loop 间隔 ≥3 秒时调用（正常 loop 是毫秒级，3 秒必属异常）。
+ * 参数 maxGap 由调用方传入（loopMaxGap 声明在下方诊断区，此处不引用）。 */
+static void dbgStall(unsigned long gapMs, unsigned long maxGapMs) {
+  if (!dbgPrefs.begin("wtccdbg", false)) return;
+  if (gapMs > dbgPrefs.getULong("stall", 0)) dbgPrefs.putULong("stall", gapMs);
+  dbgPrefs.putULong("lmg", maxGapMs);
+  dbgPrefs.end();
+}
 
 /* ======== v5.29：修正 v5.28 PUB_GUARD「15 秒阻塞」慢性毒药 ========
  * 现象（2026-11-17）：升 v5.28 后「打不开网页」——首页加载 3~20 秒甚至超时，
@@ -442,7 +508,16 @@ static void wdgCb(void*) {
   // 用「非零且超时」判定，避免开机瞬间误重启。
   if (wdgLastFeed != 0 && (millis() - wdgLastFeed) > WDG_TIMEOUT_MS) {
     // 重启前尽量留一条串口线索（若接了串口），再干净重启。
-    Serial.printf("[WDG] loop 卡死 %lums，触发自愈重启\r\n", (unsigned long)(millis() - wdgLastFeed));
+    unsigned long stuck = (unsigned long)(millis() - wdgLastFeed);
+    Serial.printf("[WDG] loop 卡死 %lums，触发自愈重启\r\n", stuck);
+    /* v5.30：把「这次是看门狗干的」落盘。ESP.restart() 走的是软件复位，
+     * 下次开机 esp_reset_reason() 只会回 SW，分不清是人点重启还是看门狗 ——
+     * 这个标志就是用来补上这一层的。 */
+    if (dbgPrefs.begin("wtccdbg", false)) {
+      dbgPrefs.putBool("wdg", true);
+      dbgPrefs.putULong("stall", stuck);
+      dbgPrefs.end();
+    }
     delay(50);
     ESP.restart();
   }
@@ -1511,6 +1586,13 @@ String stateText() {
   s += ",\"hwm\":\"" + String(HW_MODEL) + "\"";
   s += ",\"hwr\":\"" + String(HW_REV) + "\"";
   s += ",\"build\":\"" + String(FW_BUILD) + "\"";
+  /* v5.30 诊断三件套（给排障用，网页不一定展示，HTTP 直接读即可）：
+   *   rr  = 本次开机的复位原因（POWERON/BROWNOUT/SW/TASK_WDT…）
+   *   bc  = 累计上电次数（跨复位累加，掉电复位不清零）
+   *   lmg = 上一轮会话的 loop 峰值间隔（ms），复位后才看得到真实值 */
+  s += ",\"rr\":\"" + String(resetReasonTxt) + (prevWdgReset ? "+WDG" : "") + "\"";
+  s += ",\"bc\":" + String(bootCnt);
+  s += ",\"lmg\":" + String(prevSessionMaxGap);
   s += ",\"pubfail\":" + String(dispubFail);
   s += "}";
   return s;
@@ -3130,9 +3212,15 @@ void setup() {
   pumpOut(0, 0, 0);
   Serial.begin(115200);                 // USB-UART(CH340) 调试串口
   delay(50);
+  // v5.30：先把「上一轮怎么挂的」读出来（NVS，复位不丢），再记 BOOT 日志。
+  dbgBootRecord();
   Serial.printf("[BOOT] %s build=%s hw=%s ready (DOIT ESP32-32E, Modbus slave addr 1 @115200)\r\n",
                 FW_VER, FW_BUILD, WTCC_BOARD_TAG);
-  evLog("BOOT", String(FW_VER) + " 启动 · " + WTCC_BOARD_TAG);
+  /* v5.30：BOOT 日志必须自带复位原因 —— 这是复位后唯一还活着的证据。
+   * 文案控制在 EV_LEN(64) 内，板卡型号已由 /state 的 btag 给出，这里不重复。 */
+  evLog("BOOT", String(FW_VER) + " 启动 reset=" + resetReasonTxt +
+                 (prevWdgReset ? "+WDG" : "") +
+                 " 上轮峰=" + String(prevSessionMaxGap) + "ms");
 
   // v5.28 任务级看门狗：起独立后台定时器，loop 卡死超 30 秒自动重启自愈。
   // 必须先启动，才能兜住下面 WiFi.begin / mqttConnect 里万一出现的阻塞。
@@ -3196,7 +3284,17 @@ void loop() {
   wdgLastFeed = millis();
   // v5.3m：loop 阻塞时长统计。若 >1000ms，说明有代码卡住主循环（WebServer 全靠 loop 驱动）
   unsigned long nowLoop = millis();
-  if (loopLastMs) { unsigned long g = nowLoop - loopLastMs; if (g > loopMaxGap) loopMaxGap = g; }
+  if (loopLastMs) {
+    unsigned long g = nowLoop - loopLastMs;
+    if (g > loopMaxGap) loopMaxGap = g;
+    /* v5.30：单次 loop 卡顿 ≥3 秒 = 明显异常（正常是毫秒级），记一条日志并落盘。
+     * 这样即便随后欠压复位把 RAM 清空，「卡在哪一秒、卡了多久」在下次开机仍能查到。 */
+    if (g >= 3000UL) {
+      static unsigned long stallLogged = 0;   // 只在刷新记录时落盘，避免反复写 NVS
+      evLog("STALL", String(g) + "ms 主循环被阻塞");
+      if (g > stallLogged) { stallLogged = g; dbgStall(g, loopMaxGap); }
+    }
+  }
   loopLastMs = nowLoop;
   server.handleClient();
   ArduinoOTA.handle();   // v5.7：处理 IDE 无线烧录请求（无请求时开销可忽略）
