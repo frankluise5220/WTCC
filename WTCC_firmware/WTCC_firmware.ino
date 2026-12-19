@@ -1,4 +1,4 @@
-/* v5.31 · WTCC 换水控制器固件 · 硬件 WTCC-ESP32-RLY4-V1
+/* v5.32 · WTCC 换水控制器固件 · 硬件 WTCC-ESP32-RLY4-V1
  * ⚠ 两个版本号各管一段，都要改：
  *    · 软件版本 = 下面的 #define FW_VER        → 改固件逻辑就动它
  *    · 硬件型号 = 后面的 HW_MODEL / HW_REV 宏   → 换板子/改电路才动
@@ -83,7 +83,7 @@
  * 所以"到底烧进去没有"看时间戳即可，不必再靠版本号猜。
  * 硬件型号另有 HW_MODEL / HW_REV（见文件前部「硬件身份」一节），不在这里。
  * ⚠ 改 FW_VER 时，把【文件第 1 行】的版本号一起改 —— 那行是给人一眼看版本用的。 */
-#define FW_VER   "v5.31"
+#define FW_VER   "v5.32"
 #define FW_BUILD __DATE__ " " __TIME__
 
 /* ======== v5.30：让「为什么重启」能被事后查到 ========
@@ -789,11 +789,13 @@ unsigned long tmr = 0, lastWiFiRetry = 0, lastMqttTry = 0, lastPub = 0, lastDisp
 bool holdALost = false, holdBLost = false;
 unsigned long holdAT0 = 0, holdBT0 = 0;
 byte dispubFail = 0;
-/* v5.31：MQTT 连接结果留痕（/state.mst 与 /log），断连时不必再从现象倒推。
+/* v5.32：MQTT 连接结果留痕（/state.mst 与 /log），断连时不必再从现象倒推。
  *   lastMqttState = 最近一次 connect 失败时 mqtt.state() 的码：
  *   -4=超时(等不到 CONNACK) -3=连接丢失 -2=失败 -1=已断开 1=协议版本 2=标识符
- *   3=服务器不可用 4=账号密码错 5=未授权 */
-byte lastMqttState = 99;
+ *   3=服务器不可用 4=账号密码错 5=未授权
+ *   ⚠ 必须用 int8_t：state 是负数，用 byte 存会被读成 252（v5.31 日志里那个 state=252
+ *   其实就是 -4 超时，是自己显示错了，不是新故障码）。 */
+int8_t lastMqttState = 99;
 unsigned int lastMqttMs = 0;     // 最近一次连接成功的耗时（ms）
 byte mqttFailN = 0;              // 连续失败次数（日志只在前 3 次与每 10 次记一条，防刷爆环形缓冲）
 bool mqttWasUp = false;          // 上一轮是否处于已连接状态（用于记断开）
@@ -3283,7 +3285,7 @@ void setup() {
   // v5.29 再压到 1 秒：setSocketTimeout 的单位是【秒】（库内部 *1000 传给 lwip），
   //   最小值只能到 1。真正亚秒级的阻塞控制靠 mqttPubStates 里的 PUB_GUARD(millis 判 800ms)，
   //   这里的 1 秒只是给 mqtt.connect()/mqtt.loop() 兜底，避免半开连接把 loop 堵死。
-  mqtt.setSocketTimeout(2);   // v5.31：1 秒太紧（公网 RTT 195ms，等 CONNACK 常超 1s），退回 2 秒
+  mqtt.setSocketTimeout(3);   // v5.32：实测握手 1.2~2.0s 抖动，2 秒仍会首连超时，给到 3 秒
   WiFi.mode(WIFI_AP_STA);
   // v5.27：关闭 WiFi modem sleep。ESP32 默认开省电，空闲几十 ms 后射频打盹，
   // 导致热点/家网下的 HTTP 响应多出几十~几百 ms 延迟（网页转圈、点击卡顿）。
